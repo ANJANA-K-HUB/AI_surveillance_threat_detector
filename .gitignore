@@ -1,0 +1,23 @@
+# Virtual environment
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Model weights
+*.pt
+
+# Generated outputs & databases
+outputs/videos/*
+outputs/snapshots/*
+outputs/logs/*
+!outputs/videos/.gitkeep
+!outputs/snapshots/.gitkeep
+!outputs/logs/.gitkeep
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+.vscode/

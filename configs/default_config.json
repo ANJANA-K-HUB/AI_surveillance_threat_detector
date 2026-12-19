@@ -1,0 +1,26 @@
+{
+  "models": {
+    "base_model": "yolov8n.pt",
+    "hazard_model": null,
+    "person_conf": 0.45,
+    "hazard_conf": 0.55,
+    "iou": 0.5,
+    "tracker": "bytetrack.yaml"
+  },
+  "rois": [
+    {
+      "name": "Restricted_Zone_1",
+      "polygon": [[100, 100], [500, 100], [500, 400], [100, 400]],
+      "risk": "Critical"
+    }
+  ],
+  "abandoned_item": {
+    "classes": ["backpack", "handbag", "suitcase"],
+    "stationary_px_tolerance": 25.0,
+    "owner_proximity_px": 140.0,
+    "unattended_seconds": 15.0,
+    "risk": "Warning"
+  },
+  "alert_cooldown_seconds": 10.0,
+  "output_dir": "outputs"
+}
