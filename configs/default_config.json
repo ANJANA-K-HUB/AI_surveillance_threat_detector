@@ -1,10 +1,11 @@
 {
   "models": {
-    "base_model": "yolov8n.pt",
-    "hazard_model": null,
+    "base_model": "yolov8s.pt",
+    "hazard_model": "weapon_yolov8s_best.pt",
     "person_conf": 0.45,
-    "hazard_conf": 0.55,
+    "hazard_conf": 0.25,
     "iou": 0.5,
+    "imgsz": 640,
     "tracker": "bytetrack.yaml"
   },
   "rois": [
@@ -16,10 +17,12 @@
   ],
   "abandoned_item": {
     "classes": ["backpack", "handbag", "suitcase"],
-    "stationary_px_tolerance": 25.0,
+    "bag_conf": 0.2,
+    "stationary_px_tolerance": 40.0,
     "owner_proximity_px": 140.0,
-    "unattended_seconds": 15.0,
-    "risk": "Warning"
+    "unattended_seconds": 8.0,
+    "risk": "Warning",
+    "missed_frame_grace": 20
   },
   "alert_cooldown_seconds": 10.0,
   "output_dir": "outputs"

@@ -125,7 +125,8 @@ def run_video_pipeline(
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(str(out_video_path), fourcc, out_fps, (width, height))
 
-    rois = config.get("rois", [])
+    disable_roi = bool(config.get("disable_roi", False))
+    rois = [] if disable_roi else config.get("rois", [])
     frame_idx = 0
     latencies_ms: list[float] = []
     alert_records: list[dict[str, Any]] = []
@@ -142,7 +143,11 @@ def run_video_pipeline(
             timestamp_sec = frame_idx / out_fps
 
             detections = detector.detect_and_track(frame)
-            alerts, frame_risk = rule_engine.evaluate(detections, timestamp_sec)
+            alerts, frame_risk = rule_engine.evaluate(
+                detections,
+                timestamp_sec,
+                disable_roi=disable_roi,
+            )
             risk_counts[frame_risk] = risk_counts.get(frame_risk, 0) + 1
 
             elapsed_ms = (time.perf_counter() - t0) * 1000.0

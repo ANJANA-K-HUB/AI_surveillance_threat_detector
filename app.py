@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,28 +14,31 @@ import streamlit as st
 from src.pipeline import load_config, run_video_pipeline
 
 
-PRESET_ROIS: dict[str, list[dict[str, Any]]] = {
-    "Restricted Entry": [
-        {
-            "name": "Restricted Area",
-            "polygon": [[100, 100], [500, 100], [500, 400], [100, 400]],
-            "risk": "Critical",
-        }
-    ],
-    "Bag Watch": [
-        {
-            "name": "Lobby Watch Zone",
-            "polygon": [[80, 120], [560, 120], [560, 430], [80, 430]],
-            "risk": "Warning",
-        }
-    ],
-    "Full Check": [
-        {
-            "name": "Main Gate",
-            "polygon": [[120, 90], [520, 90], [520, 410], [120, 410]],
-            "risk": "Critical",
-        }
-    ],
+PRESET_CONFIGS: dict[str, dict[str, Any]] = {
+    "Restricted Entry": {
+        "disable_roi": False,
+        "rois": [
+            {
+                "name": "Restricted Area",
+                "polygon": [[100, 100], [500, 100], [500, 400], [100, 400]],
+                "risk": "Critical",
+            }
+        ],
+    },
+    "Bag Watch": {
+        "disable_roi": True,
+        "rois": [],
+    },
+    "Full Check": {
+        "disable_roi": False,
+        "rois": [
+            {
+                "name": "Main Gate",
+                "polygon": [[120, 90], [520, 90], [520, 410], [120, 410]],
+                "risk": "Critical",
+            }
+        ],
+    },
 }
 
 ALERT_LABELS = {
@@ -80,9 +84,9 @@ st.markdown(
         margin: 0 0 8px 0;
     }
     .soc-title {
-        font-size: 2.75rem;
+        font-size: 2.35rem;
         font-weight: 800;
-        line-height: 1.08;
+        line-height: 1.1;
         letter-spacing: -0.02em;
         color: #f8fafc;
         margin: 0 auto 10px auto;
@@ -90,7 +94,7 @@ st.markdown(
     .soc-sub {
         font-size: 1.02rem;
         color: #cbd5e1;
-        max-width: 760px;
+        max-width: 780px;
         margin: 0 auto 14px auto;
     }
     .status-pill {
@@ -168,24 +172,48 @@ def _render_kpi(col, label: str, value: Any, note: str) -> None:
     )
 
 
+def _extract_video_frame_rgb(video_path: Path) -> Any | None:
+    if not video_path.exists():
+        return None
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            return None
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    finally:
+        cap.release()
+
+
 base_cfg = load_config("configs/default_config.json")
 
-if "sensitivity" not in st.session_state:
-    st.session_state.sensitivity = float(base_cfg["models"]["person_conf"])
-if "wait_sec" not in st.session_state:
-    st.session_state.wait_sec = float(base_cfg["abandoned_item"]["unattended_seconds"])
-if "gap_sec" not in st.session_state:
-    st.session_state.gap_sec = float(base_cfg["alert_cooldown_seconds"])
-if "preset_name" not in st.session_state:
-    st.session_state.preset_name = "Restricted Entry"
+for key, default_val in {
+    "sensitivity": float(base_cfg["models"]["person_conf"]),
+    "wait_sec": float(base_cfg["abandoned_item"]["unattended_seconds"]),
+    "gap_sec": float(base_cfg["alert_cooldown_seconds"]),
+    "preset_name": "Restricted Entry",
+    "live_active": False,
+    "live_frames": 0,
+    "live_fps": 0.0,
+    "live_latency": 0.0,
+    "live_alerts": 0,
+    "last_frame_t": None,
+    "last_summary": None,
+    "current_run_id": None,
+    "show_all_runs": False,
+}.items():
+    if key not in st.session_state:
+        st.session_state[key] = default_val
 
 with st.sidebar:
     st.markdown("### Check Settings")
     preset_name = st.selectbox(
         "Area Preset",
-        options=list(PRESET_ROIS.keys()),
+        options=list(PRESET_CONFIGS.keys()),
         key="preset_name",
     )
+    if preset_name == "Bag Watch":
+        st.caption("Zone-entry alerts are paused in Bag Watch so focus stays on left-behind items.")
     sensitivity = st.slider(
         "Detection Sensitivity",
         min_value=0.15,
@@ -218,38 +246,30 @@ with st.sidebar:
         st.session_state.gap_sec = float(base_cfg["alert_cooldown_seconds"])
         st.rerun()
 
-# Top KPI strip from latest run (or zeros before first run)
-db_path = Path(base_cfg.get("output_dir", "outputs")) / "logs" / "alerts.db"
-csv_path = Path(base_cfg.get("output_dir", "outputs")) / "logs" / "alerts.csv"
-runs_df = _load_db_table(db_path, "SELECT * FROM runs ORDER BY id DESC")
-alerts_df = _load_db_table(db_path, "SELECT * FROM alerts ORDER BY id DESC")
 
-latest_run = runs_df.iloc[0] if not runs_df.empty else None
-k1, k2, k3, k4 = st.columns(4)
-_render_kpi(
-    k1,
-    "Frames Checked",
-    int(latest_run["total_frames"]) if latest_run is not None else 0,
-    f"Last clip: {latest_run['video_name']}" if latest_run is not None else "No clip checked yet",
-)
-_render_kpi(
-    k2,
-    "Playback Speed",
-    f"{float(latest_run['avg_fps']):.1f} FPS" if latest_run is not None else "0.0 FPS",
-    "Higher is smoother",
-)
-_render_kpi(
-    k3,
-    "Delay per Frame",
-    f"{float(latest_run['avg_latency_ms']):.1f} ms" if latest_run is not None else "0.0 ms",
-    "Average check time",
-)
-_render_kpi(
-    k4,
-    "Alerts Found",
-    len(alerts_df) if not alerts_df.empty else 0,
-    "Saved to report log",
-)
+def _draw_kpi_row(container, frames: int, fps: float, latency_ms: float, alerts: int, note: str) -> None:
+    with container.container():
+        k1, k2, k3, k4 = st.columns(4)
+        speed_note = "Live during check" if st.session_state.live_active else "Run average"
+        _render_kpi(k1, "Frames Checked", frames, note)
+        _render_kpi(k2, "Playback Speed", f"{fps:.1f} FPS", speed_note)
+        _render_kpi(k3, "Delay per Frame", f"{latency_ms:.1f} ms", "Average check time")
+        _render_kpi(k4, "Alerts Found", alerts, "This check only")
+
+
+kpi_slot = st.empty()
+if st.session_state.last_summary is not None:
+    s = st.session_state.last_summary
+    _draw_kpi_row(
+        kpi_slot,
+        s["total_frames"],
+        s["avg_fps"],
+        s["avg_latency_ms"],
+        s["alert_count"],
+        f"Clip: {s['video_name']}",
+    )
+else:
+    _draw_kpi_row(kpi_slot, 0, 0.0, 0.0, 0, "Ready — start a check")
 
 st.markdown("")
 
@@ -263,19 +283,30 @@ with right_vid:
     )
     selected_local = st.selectbox("Or pick a sample clip", [""] + local_videos)
 
-run_btn = st.button("Start Safety Check", type="primary")
+btn_run, btn_clear = st.columns([1, 0.35])
+run_btn = btn_run.button("Start Safety Check", type="primary")
+if btn_clear.button("Clear View", use_container_width=True):
+    st.session_state.last_summary = None
+    st.session_state.current_run_id = None
+    st.session_state.show_all_runs = False
+    st.session_state.live_frames = 0
+    st.session_state.live_fps = 0.0
+    st.session_state.live_latency = 0.0
+    st.session_state.live_alerts = 0
+    st.rerun()
 
 prog_bar = st.progress(0.0)
 status_text = st.empty()
-preview_slot = st.empty()
 
 if run_btn:
+    preset_cfg = PRESET_CONFIGS[preset_name]
     cfg = json.loads(json.dumps(base_cfg))
     cfg["models"]["person_conf"] = float(sensitivity)
     cfg["models"]["hazard_conf"] = max(float(sensitivity), float(base_cfg["models"]["hazard_conf"]))
     cfg["abandoned_item"]["unattended_seconds"] = float(wait_sec)
     cfg["alert_cooldown_seconds"] = float(gap_sec)
-    cfg["rois"] = PRESET_ROIS[preset_name]
+    cfg["rois"] = preset_cfg["rois"]
+    cfg["disable_roi"] = preset_cfg["disable_roi"]
 
     temp_path: Path | None = None
     if uploaded_file is not None:
@@ -292,39 +323,97 @@ if run_btn:
         st.warning("Please upload a video clip or pick a sample clip first.")
         st.stop()
 
+    st.session_state.live_active = True
+    st.session_state.live_frames = 0
+    st.session_state.live_fps = 0.0
+    st.session_state.live_latency = 0.0
+    st.session_state.live_alerts = 0
+    st.session_state.last_frame_t = time.perf_counter()
+
     def on_frame(frame_idx: int, total_est: int, annotated_bgr, alerts):
+        now = time.perf_counter()
+        prev_t = st.session_state.last_frame_t or now
+        dt_ms = max((now - prev_t) * 1000.0, 1e-3) if frame_idx > 1 else 0.0
+        st.session_state.last_frame_t = now
+
+        st.session_state.live_frames = frame_idx
+        st.session_state.live_alerts += len(alerts)
+        if dt_ms > 0:
+            st.session_state.live_latency = dt_ms
+            st.session_state.live_fps = 1000.0 / dt_ms
+
+        _draw_kpi_row(
+            kpi_slot,
+            st.session_state.live_frames,
+            st.session_state.live_fps,
+            st.session_state.live_latency,
+            st.session_state.live_alerts,
+            f"Checking: {display_name}",
+        )
+
         denom = max(total_est, frame_idx, 1)
         prog_bar.progress(min(frame_idx / denom, 1.0))
         note = f" — {len(alerts)} alert(s) spotted" if alerts else ""
         status_text.info(f"Checking {display_name} (frame {frame_idx}){note}")
-        if frame_idx % 5 == 0 or frame_idx == 1:
-            rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
-            preview_slot.image(rgb, caption=f"Frame {frame_idx}", use_container_width=True)
 
-    with st.spinner("Checking video for safety alerts..."):
-        summary = run_video_pipeline(video_to_run, cfg, progress_callback=on_frame)
+    try:
+        with st.spinner("Checking video for safety alerts..."):
+            summary = run_video_pipeline(video_to_run, cfg, progress_callback=on_frame)
+    finally:
+        st.session_state.live_active = False
+        if temp_path and temp_path.exists():
+            temp_path.unlink(missing_ok=True)
 
-    if temp_path and temp_path.exists():
-        temp_path.unlink(missing_ok=True)
-
+    st.session_state.last_summary = summary
+    st.session_state.current_run_id = summary.get("run_id")
+    st.session_state.show_all_runs = False
+    _draw_kpi_row(
+        kpi_slot,
+        summary["total_frames"],
+        summary["avg_fps"],
+        summary["avg_latency_ms"],
+        summary["alert_count"],
+        f"Clip: {summary['video_name']}",
+    )
     prog_bar.progress(1.0)
     status_text.success(f"Done checking {summary['video_name']} — {summary['alert_count']} alert(s) logged.")
-    st.rerun()
 
 # Simple-language results section
 st.divider()
-st.markdown("### Results & Saved Evidence")
+hdr_left, hdr_right = st.columns([2.2, 1])
+with hdr_left:
+    st.markdown("### Results & Saved Evidence")
+with hdr_right:
+    show_all_runs = st.toggle(
+        "Show All Past Runs",
+        key="show_all_runs",
+        help="Off shows only the latest check; on shows every run saved in the database.",
+    )
 
+db_path = Path(base_cfg.get("output_dir", "outputs")) / "logs" / "alerts.db"
+csv_path = Path(base_cfg.get("output_dir", "outputs")) / "logs" / "alerts.csv"
 runs_df = _load_db_table(db_path, "SELECT * FROM runs ORDER BY id DESC")
 alerts_df = _load_db_table(db_path, "SELECT * FROM alerts ORDER BY id DESC")
+
+active_run_id = st.session_state.current_run_id
+if not show_all_runs and not alerts_df.empty:
+    if active_run_id is not None:
+        scoped_alerts_df = alerts_df[alerts_df["run_id"] == active_run_id].copy()
+    else:
+        scoped_alerts_df = alerts_df.iloc[0:0].copy()
+else:
+    scoped_alerts_df = alerts_df.copy()
 
 tab_alerts, tab_snaps, tab_runs = st.tabs(["Alert List", "Saved Snapshots", "Run History"])
 
 with tab_alerts:
-    if alerts_df.empty:
-        st.info("No safety alerts recorded yet.")
+    if scoped_alerts_df.empty:
+        if not show_all_runs and active_run_id is None:
+            st.info("Start a safety check to view alerts for the current run, or toggle Show All Past Runs.")
+        else:
+            st.info("No safety alerts recorded for this view.")
     else:
-        friendly_df = alerts_df.copy()
+        friendly_df = scoped_alerts_df.copy()
         friendly_df["What Happened"] = friendly_df["alert_type"].map(lambda x: ALERT_LABELS.get(x, x))
         friendly_df["Severity"] = friendly_df["risk_level"].map(lambda x: RISK_LABELS.get(x, x))
         friendly_df["Object"] = friendly_df["label"]
@@ -339,12 +428,26 @@ with tab_alerts:
         st.dataframe(view_df[cols_to_show], use_container_width=True)
 
 with tab_snaps:
-    if alerts_df.empty:
-        st.info("No snapshots saved yet.")
+    last_summary = st.session_state.last_summary
+    if last_summary and last_summary.get("output_video"):
+        out_vid = Path(str(last_summary["output_video"]))
+        sample_rgb = _extract_video_frame_rgb(out_vid)
+        if sample_rgb is not None:
+            st.caption(f"Annotated video preview: {out_vid.name}")
+            st.image(sample_rgb, caption=f"Sample frame from {last_summary['video_name']}", use_container_width=True)
+            st.divider()
+
+    if scoped_alerts_df.empty:
+        if not show_all_runs and active_run_id is None:
+            st.info("Start a safety check to view snapshots for the current run, or toggle Show All Past Runs.")
+        else:
+            st.info("No alert snapshots saved for this view.")
     else:
-        snap_rows = alerts_df[alerts_df["snapshot_path"].notna() & (alerts_df["snapshot_path"] != "")].head(12)
+        snap_rows = scoped_alerts_df[
+            scoped_alerts_df["snapshot_path"].notna() & (scoped_alerts_df["snapshot_path"] != "")
+        ].head(12)
         if snap_rows.empty:
-            st.info("No snapshot images found.")
+            st.info("No alert snapshot images found.")
         else:
             cols = st.columns(3)
             for idx, (_, row) in enumerate(snap_rows.iterrows()):
